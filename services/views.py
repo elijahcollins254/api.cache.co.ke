@@ -12,7 +12,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
-from marketplace.models import MerchantProfile, Product, ProductCategory
+from marketplace.models import MerchantProfile, Product, ProductCategory, Shop
 from marketplace.serializers import ShopSerializer, marketplace_asset_url
 from orders.models import OrderItem, ProductOrderItem
 from payments.models import Payment

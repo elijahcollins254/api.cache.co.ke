@@ -555,7 +555,10 @@ class ShopViewSet(viewsets.ModelViewSet):
         serializer = self.get_serializer(data=payload)
         serializer.is_valid(raise_exception=True)
         shop = serializer.save(owner=merchant)
-        return Response(ShopSerializer(shop).data, status=status.HTTP_201_CREATED)
+        return Response(
+            ShopSerializer(shop, context={'request': request}).data,
+            status=status.HTTP_201_CREATED,
+        )
 
     def perform_update(self, serializer):
         merchant = _merchant_for_request(self.request)

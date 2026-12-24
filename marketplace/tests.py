@@ -1150,7 +1150,8 @@ class MerchantDashboardTests(TestCase):
         self.assertEqual(products_response.status_code, 200)
         self.assertEqual([item['id'] for item in products_response.data], [self.product.id])
         self.assertEqual(services_response.status_code, 200)
-        self.assertEqual([item['id'] for item in services_response.data], [inactive_service.id])
+        service_items = services_response.data.get('results', services_response.data)
+        self.assertEqual([item['id'] for item in service_items], [inactive_service.id])
 
     def test_customer_can_register_a_merchant_profile_and_receive_paybill_reference(self):
         self.client.force_authenticate(user=self.customer)
