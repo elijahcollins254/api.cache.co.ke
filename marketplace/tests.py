@@ -1123,6 +1123,35 @@ class MerchantDashboardTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, {'business': None})
 
+    def test_shop_directory_includes_new_shops_without_exposing_owner_details(self):
+        response = self.client.get('/marketplace/shop-directory/')
+
+        self.assertEqual(response.status_code, 200)
+        shop = next(item for item in response.data if item['id'] == self.shop.id)
+        self.assertFalse(shop['is_verified'])
+        self.assertIsNone(shop['logo'])
+        self.assertNotIn('owner', shop)
+        self.assertNotIn('phone', shop)
+
+    def test_merchants_can_load_unpublished_listings_for_their_own_shop(self):
+        self.product.is_active = False
+        self.product.save(update_fields=['is_active'])
+        inactive_service = Service.objects.create(
+            name='Private service',
+            shop=self.shop,
+            price='50.00',
+            is_active=False,
+        )
+        self.client.force_authenticate(user=self.merchant_user)
+
+        products_response = self.client.get('/marketplace/products/?shop=merchant-shop')
+        services_response = self.client.get('/services/?shop=merchant-shop')
+
+        self.assertEqual(products_response.status_code, 200)
+        self.assertEqual([item['id'] for item in products_response.data], [self.product.id])
+        self.assertEqual(services_response.status_code, 200)
+        self.assertEqual([item['id'] for item in services_response.data], [inactive_service.id])
+
     def test_customer_can_register_a_merchant_profile_and_receive_paybill_reference(self):
         self.client.force_authenticate(user=self.customer)
 

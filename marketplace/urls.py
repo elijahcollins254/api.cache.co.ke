@@ -7,6 +7,7 @@ from .views import (
 	MerchantEarningsView,
 	MerchantOrderFulfillmentView,
 	MerchantOrdersView,
+	MarketplaceShopDirectoryView,
 	MerchantProfileViewSet,
 	ProductCategoryViewSet,
 	ProductViewSet,
@@ -23,6 +24,7 @@ router.register('shops', ShopViewSet, basename='shop')
 router.register('products', ProductViewSet, basename='product')
 
 urlpatterns = [
+	path('shop-directory/', MarketplaceShopDirectoryView.as_view(), name='marketplace-shop-directory'),
 	path('merchant/admin/', AdminMerchantDirectoryView.as_view(), name='admin-merchant-directory'),
 	path('merchant/dashboard/', MerchantDashboardView.as_view(), name='merchant-dashboard'),
 	path('merchant/orders/', MerchantOrdersView.as_view(), name='merchant-orders'),

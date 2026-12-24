@@ -35,6 +35,7 @@ from .serializers import (
     ProductSerializer,
     ShopCategorySerializer,
     ShopSerializer,
+    marketplace_asset_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -218,6 +219,34 @@ class MerchantDashboardView(APIView):
                 for entry in activity
             ],
         })
+
+
+class MarketplaceShopDirectoryView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        shops = Shop.objects.filter(status__in=['active', 'pending']).select_related(
+            'category', 'owner',
+        ).order_by('name')
+        return Response([
+            {
+                'id': shop.id,
+                'name': shop.name,
+                'slug': shop.slug,
+                'description': shop.description,
+                'status': shop.status,
+                'is_verified': shop.is_verified,
+                'category': (
+                    {'name': shop.category.name, 'slug': shop.category.slug}
+                    if shop.category_id else None
+                ),
+                'logo': (
+                    marketplace_asset_url(shop.logo_asset, request)
+                    or (request.build_absolute_uri(shop.logo.url) if shop.logo else None)
+                ) if shop.is_verified else None,
+            }
+            for shop in shops
+        ])
 
 
 class MerchantOrdersView(APIView):
@@ -564,6 +593,15 @@ class ProductViewSet(viewsets.ModelViewSet):
         if shop_slug:
             qs = qs.filter(shop__slug=shop_slug)
         if self.action in ['list', 'retrieve']:
+            merchant = _merchant_for_request(self.request) if self.request.user.is_authenticated else None
+            if merchant and shop_slug and Shop.objects.filter(
+                slug=shop_slug,
+                owner=merchant,
+            ).exists():
+                return Product.objects.filter(
+                    shop__slug=shop_slug,
+                    shop__owner=merchant,
+                ).select_related('category', 'shop', 'shop__category', 'shop__owner', 'shop__owner__user')
             qs = qs.filter(
                 shop__is_verified=True,
                 shop__status='active',

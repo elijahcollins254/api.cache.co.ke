@@ -50,6 +50,17 @@ class ServiceViewSet(viewsets.ModelViewSet):
         if shop_slug:
             queryset = queryset.filter(shop__slug=shop_slug)
         if self.action in ['list', 'retrieve', 'catalog']:
+            merchant = (
+                MerchantProfile.objects.filter(user=self.request.user).first()
+                if self.request.user.is_authenticated else None
+            )
+            if (
+                self.action == 'list'
+                and merchant
+                and shop_slug
+                and Shop.objects.filter(slug=shop_slug, owner=merchant).exists()
+            ):
+                return queryset
             queryset = queryset.filter(is_active=True)
             queryset = queryset.exclude(shop__isnull=True)
             queryset = queryset.filter(shop__status='active')
