@@ -116,6 +116,7 @@ INSTALLED_APPS = [
     'financing',
     'casino',
     'analytics.apps.AnalyticsConfig',
+    'uploads.apps.UploadsConfig',
     'rest_framework',
     'rest_framework.authtoken',
     'corsheaders',
@@ -171,6 +172,16 @@ REST_FRAMEWORK = {
         'rest_framework.filters.OrderingFilter',
     ],
 }
+
+AWS_S3_BUCKET = os.getenv('AWS_S3_BUCKET', '')
+AWS_S3_REGION = os.getenv('AWS_S3_REGION', '')
+AWS_S3_ENDPOINT_URL = os.getenv('AWS_S3_ENDPOINT_URL') or None
+try:
+    UPLOAD_PRESIGN_TTL_SECONDS = int(os.getenv('UPLOAD_PRESIGN_TTL_SECONDS', '600'))
+except ValueError as exc:
+    raise ImproperlyConfigured('UPLOAD_PRESIGN_TTL_SECONDS must be an integer.') from exc
+if not 60 <= UPLOAD_PRESIGN_TTL_SECONDS <= 3600:
+    raise ImproperlyConfigured('UPLOAD_PRESIGN_TTL_SECONDS must be between 60 and 3600.')
 
 # Database
 # https://docs.djangoproject.com/en/4.1/ref/settings/#databases
