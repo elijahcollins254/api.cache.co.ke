@@ -38,6 +38,13 @@ class Service(models.Model):
     description = models.TextField(blank=True)
     image = models.ImageField(upload_to='services/', null=True, blank=True, help_text='Service image')
     image_url = models.URLField(blank=True, null=True, help_text='Remote image URL (preferred over uploaded image)')
+    image_asset = models.ForeignKey(
+        'uploads.UploadedAsset',
+        on_delete=models.SET_NULL,
+        related_name='merchant_service_images',
+        null=True,
+        blank=True,
+    )
     is_active = models.BooleanField(default=True, help_text='Inactive services will be hidden from the website')
     created_at = models.DateTimeField(auto_now_add=True, null=True)
     updated_at = models.DateTimeField(auto_now=True)

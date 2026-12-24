@@ -8,11 +8,12 @@ from django.utils.text import slugify
 from rest_framework import viewsets, permissions, filters
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
-from marketplace.models import Product, ProductCategory
-from marketplace.serializers import ShopSerializer
+from marketplace.models import MerchantProfile, Product, ProductCategory
+from marketplace.serializers import ShopSerializer, marketplace_asset_url
 from orders.models import OrderItem, ProductOrderItem
 from payments.models import Payment
 from .models import Service, ServiceCategory
@@ -54,6 +55,23 @@ class ServiceViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(shop__status='active')
             queryset = queryset.filter(shop__is_verified=True)
         return queryset
+
+    def _ensure_merchant_owns_service_shop(self, shop):
+        merchant = MerchantProfile.objects.filter(user=self.request.user).first()
+        if not merchant or not shop or shop.owner_id != merchant.id:
+            raise PermissionDenied('You can only manage services for your own shop.')
+
+    def perform_create(self, serializer):
+        self._ensure_merchant_owns_service_shop(serializer.validated_data.get('shop'))
+        serializer.save()
+
+    def perform_update(self, serializer):
+        self._ensure_merchant_owns_service_shop(serializer.instance.shop)
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        self._ensure_merchant_owns_service_shop(instance.shop)
+        instance.delete()
 
     @action(detail=False, methods=['get'], url_path='catalog')
     def catalog(self, request):
@@ -149,7 +167,9 @@ class ServiceViewSet(viewsets.ModelViewSet):
                 'category': service.category.slug if service.category else (service.category_name or 'Services'),
                 'description': service.description,
                 'price': float(service.price),
-                'image_url': service.image_url or (request.build_absolute_uri(service.image.url) if service.image else None),
+                'image_url': marketplace_asset_url(service.image_asset, request) or service.image_url or (
+                    request.build_absolute_uri(service.image.url) if service.image else None
+                ),
                 'shop': ShopSerializer(service.shop, context={'request': request}).data if service.shop else None,
             }
             if popular:
@@ -167,7 +187,9 @@ class ServiceViewSet(viewsets.ModelViewSet):
                 'description': product.description,
                 'price': float(product.price),
                 'stock_quantity': product.stock_quantity,
-                'image_url': product.image_url or (request.build_absolute_uri(product.image.url) if product.image else None),
+                'image_url': marketplace_asset_url(product.image_asset, request) or product.image_url or (
+                    request.build_absolute_uri(product.image.url) if product.image else None
+                ),
                 'shop': ShopSerializer(product.shop, context={'request': request}).data if product.shop else None,
             }
             if popular:

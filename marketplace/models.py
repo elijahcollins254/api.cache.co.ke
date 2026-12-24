@@ -19,11 +19,25 @@ class MerchantProfile(models.Model):
     description = models.TextField(blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     is_verified = models.BooleanField(default=False)
+    paybill_account_number = models.CharField(
+        max_length=16,
+        unique=True,
+        null=True,
+        blank=True,
+        editable=False,
+        help_text='Stable numeric account reference for the Cache Industries Paybill.',
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     def save(self, *args, **kwargs):
         self.merchant_username = slugify(self.merchant_username or self.business_name)
         super().save(*args, **kwargs)
+        if self.paybill_account_number is None:
+            self.paybill_account_number = str(100000 + self.pk)
+            type(self).objects.filter(
+                pk=self.pk,
+                paybill_account_number__isnull=True,
+            ).update(paybill_account_number=self.paybill_account_number)
 
     def __str__(self):
         return self.business_name
@@ -94,6 +108,20 @@ class Shop(models.Model):
     description = models.TextField(blank=True)
     logo = models.ImageField(upload_to='shops/logos/', blank=True, null=True)
     banner = models.ImageField(upload_to='shops/banners/', blank=True, null=True)
+    logo_asset = models.ForeignKey(
+        'uploads.UploadedAsset',
+        on_delete=models.SET_NULL,
+        related_name='merchant_shop_logos',
+        null=True,
+        blank=True,
+    )
+    banner_asset = models.ForeignKey(
+        'uploads.UploadedAsset',
+        on_delete=models.SET_NULL,
+        related_name='merchant_shop_banners',
+        null=True,
+        blank=True,
+    )
     is_verified = models.BooleanField(default=False)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='active')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -122,6 +150,13 @@ class Product(models.Model):
     stock_quantity = models.PositiveIntegerField(default=0)
     image = models.ImageField(upload_to='products/', blank=True, null=True)
     image_url = models.URLField(blank=True, null=True)
+    image_asset = models.ForeignKey(
+        'uploads.UploadedAsset',
+        on_delete=models.SET_NULL,
+        related_name='merchant_product_images',
+        null=True,
+        blank=True,
+    )
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
 

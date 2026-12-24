@@ -13,6 +13,7 @@ from django.core.exceptions import ValidationError
 from rest_framework.test import APIClient
 
 from .models import MerchantProfile, MerchantLedgerEntry, MerchantOrderFulfillment, MerchantWallet, Shop, ShopCategory, Product, ProductCategory
+from uploads.models import UploadedAsset
 from services.models import Service, ServiceCategory
 from marketplace.admin import ProductAdmin, ProductCategoryAdmin, activate_products, deactivate_products
 from services.admin import ServiceCategoryAdmin
@@ -38,6 +39,7 @@ class MarketplaceModelsTest(TestCase):
             phone='+254712345678',
             status='verified',
         )
+        self.api_client = APIClient()
 
     def test_shop_slug_and_username_are_unique(self):
         shop = Shop.objects.create(
@@ -48,6 +50,99 @@ class MarketplaceModelsTest(TestCase):
             is_verified=True,
         )
         self.assertEqual(shop.owner.merchant_username, 'freshbasket')
+
+    def test_merchant_receives_a_stable_numeric_paybill_account_number(self):
+        account_number = self.merchant.paybill_account_number
+        self.assertRegex(account_number, r'^\d{6,}$')
+
+        self.merchant.business_name = 'Updated Fresh Basket'
+        self.merchant.save()
+        self.merchant.refresh_from_db()
+
+        self.assertEqual(self.merchant.paybill_account_number, account_number)
+
+    def test_merchant_can_attach_its_uploaded_shop_logo(self):
+        asset = UploadedAsset.objects.create(
+            owner=self.user,
+            purpose='shop_logo',
+            original_filename='logo.png',
+            object_key='uploads/test/shop-logo.png',
+            content_type='image/png',
+            size_bytes=128,
+            status=UploadedAsset.Status.UPLOADED,
+        )
+        self.api_client.force_authenticate(user=self.user)
+
+        response = self.api_client.post(
+            '/marketplace/shops/',
+            {'name': 'Uploaded Logo Shop', 'slug': 'uploaded-logo-shop', 'logo_upload_id': asset.pk},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        shop = Shop.objects.get(pk=response.data['id'])
+        self.assertEqual(shop.logo_asset_id, asset.pk)
+        self.assertTrue(response.data['logo_url'].endswith(f'/uploads/{asset.pk}/marketplace-image/'))
+
+    def test_merchant_cannot_attach_another_users_uploaded_product_image(self):
+        other_user = User.objects.create_user(username='image_asset_owner', password='SecurePass123')
+        asset = UploadedAsset.objects.create(
+            owner=other_user,
+            purpose='product_image',
+            original_filename='product.png',
+            object_key='uploads/test/other-product.png',
+            content_type='image/png',
+            size_bytes=128,
+            status=UploadedAsset.Status.UPLOADED,
+        )
+        shop = Shop.objects.create(
+            owner=self.merchant,
+            name='Fresh Basket Products',
+            slug='fresh-basket-products',
+        )
+        self.api_client.force_authenticate(user=self.user)
+
+        response = self.api_client.post(
+            '/marketplace/products/',
+            {
+                'shop_id': shop.pk,
+                'name': 'Product with foreign image',
+                'price': '25.00',
+                'image_upload_id': asset.pk,
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Product.objects.filter(name='Product with foreign image').exists())
+
+    def test_service_creation_is_limited_to_the_shop_owner(self):
+        other_user = User.objects.create_user(
+            username='service_shop_owner',
+            password='SecurePass123',
+            role='merchant',
+        )
+        other_merchant = MerchantProfile.objects.create(
+            user=other_user,
+            merchant_username='service-shop-owner',
+            business_name='Another Merchant',
+            phone='+254700000004',
+        )
+        other_shop = Shop.objects.create(
+            owner=other_merchant,
+            name='Another Merchant Shop',
+            slug='another-merchant-shop',
+        )
+        self.api_client.force_authenticate(user=self.user)
+
+        response = self.api_client.post(
+            '/services/',
+            {'shop_id': other_shop.pk, 'name': 'Unauthorized service', 'price': '100.00'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(Service.objects.filter(name='Unauthorized service').exists())
 
     def test_product_requires_shop_and_price(self):
         with self.assertRaises(ValidationError):
@@ -999,6 +1094,13 @@ class MerchantDashboardTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['business']['name'], self.merchant.business_name)
+        self.assertEqual(response.data['business']['business_name'], self.merchant.business_name)
+        self.assertEqual(response.data['business']['merchant_username'], self.merchant.merchant_username)
+        self.assertEqual(response.data['business']['phone'], self.merchant.phone)
+        self.assertEqual(
+            response.data['business']['paybill_account_number'],
+            self.merchant.paybill_account_number,
+        )
         self.assertEqual(response.data['wallet_balance'], '450.00')
         self.assertEqual(Decimal(response.data['earnings_this_month']), Decimal('120.00'))
         self.assertEqual(response.data['open_orders'], 1)
@@ -1020,6 +1122,24 @@ class MerchantDashboardTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, {'business': None})
+
+    def test_customer_can_register_a_merchant_profile_and_receive_paybill_reference(self):
+        self.client.force_authenticate(user=self.customer)
+
+        response = self.client.post(
+            '/marketplace/merchants/register/',
+            {
+                'business_name': 'New Merchant Business',
+                'merchant_username': 'new-merchant-business',
+                'phone': '+254711111111',
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['paybill_account_number'], MerchantProfile.objects.get(user=self.customer).paybill_account_number)
+        self.customer.refresh_from_db()
+        self.assertEqual(self.customer.role, 'merchant')
 
     def test_dashboard_requires_authentication(self):
         response = self.client.get('/marketplace/merchant/dashboard/')

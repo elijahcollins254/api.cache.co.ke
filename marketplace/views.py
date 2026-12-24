@@ -12,6 +12,7 @@ import logging
 import re
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -181,14 +182,21 @@ class MerchantDashboardView(APIView):
 
         return Response({
             'business': {
+                'id': merchant.id,
                 'name': merchant.business_name,
                 'username': merchant.merchant_username,
+                'business_name': merchant.business_name,
+                'merchant_username': merchant.merchant_username,
+                'phone': merchant.phone,
+                'email': merchant.email,
+                'description': merchant.description,
+                'paybill_account_number': merchant.paybill_account_number,
                 'status': merchant.status,
                 'is_verified': merchant.is_verified,
                 'shops': list(
                     Shop.objects.filter(owner=merchant)
                     .order_by('name')
-                    .values('name', 'slug')
+                    .values('id', 'name', 'slug', 'status', 'is_verified')
                 ),
             },
             'currency': 'KES',
@@ -430,6 +438,17 @@ class MerchantProfileViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        existing = MerchantProfile.objects.filter(user=request.user).first()
+        if existing:
+            serializer = self.get_serializer(existing)
+            return Response(serializer.data)
+
+        if request.user.is_staff or request.user.is_superuser or getattr(request.user, 'role', None) not in ('customer', 'merchant'):
+            return Response(
+                {'detail': 'Use a customer account to register a merchant business.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         if MerchantProfile.objects.filter(merchant_username__iexact=merchant_username).exists():
             return Response(
                 {'detail': 'This merchant username is already taken.'},
@@ -444,6 +463,9 @@ class MerchantProfileViewSet(viewsets.ModelViewSet):
             phone=phone,
             status='pending',
         )
+        if request.user.role != 'merchant':
+            request.user.role = 'merchant'
+            request.user.save(update_fields=['role'])
         serializer = self.get_serializer(merchant)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
@@ -499,12 +521,24 @@ class ShopViewSet(viewsets.ModelViewSet):
         if merchant is None:
             return Response({'detail': 'You must register as a merchant before creating a shop.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        payload = dict(request.data)
+        payload = request.data.copy()
         payload['owner'] = merchant.id
         serializer = self.get_serializer(data=payload)
         serializer.is_valid(raise_exception=True)
         shop = serializer.save(owner=merchant)
         return Response(ShopSerializer(shop).data, status=status.HTTP_201_CREATED)
+
+    def perform_update(self, serializer):
+        merchant = _merchant_for_request(self.request)
+        if not merchant or serializer.instance.owner_id != merchant.id:
+            raise PermissionDenied('You can only update your own shops.')
+        serializer.save(owner=merchant)
+
+    def perform_destroy(self, instance):
+        merchant = _merchant_for_request(self.request)
+        if not merchant or instance.owner_id != merchant.id:
+            raise PermissionDenied('You can only delete your own shops.')
+        instance.delete()
 
     @action(detail=True, methods=['get'])
     def products(self, request, slug=None):
@@ -563,7 +597,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         except Shop.DoesNotExist:
             return Response({'detail': 'You can only create products for your own shop.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        payload = dict(request.data)
+        payload = request.data.copy()
         payload['shop_id'] = shop.id
         if not payload.get('slug'):
             payload['slug'] = slugify(payload.get('name', ''))
