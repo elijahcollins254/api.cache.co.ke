@@ -3,6 +3,7 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
 	AdminMerchantDirectoryView,
+	MerchantDashboardView,
 	MerchantEarningsView,
 	MerchantOrderFulfillmentView,
 	MerchantOrdersView,
@@ -23,6 +24,7 @@ router.register('products', ProductViewSet, basename='product')
 
 urlpatterns = [
 	path('merchant/admin/', AdminMerchantDirectoryView.as_view(), name='admin-merchant-directory'),
+	path('merchant/dashboard/', MerchantDashboardView.as_view(), name='merchant-dashboard'),
 	path('merchant/orders/', MerchantOrdersView.as_view(), name='merchant-orders'),
 	path('merchant/orders/<int:order_id>/fulfillment/', MerchantOrderFulfillmentView.as_view(), name='merchant-order-fulfillment'),
 	path('merchant/earnings/', MerchantEarningsView.as_view(), name='merchant-earnings'),

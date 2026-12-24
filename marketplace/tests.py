@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -940,6 +941,90 @@ class MerchantDashboardTests(TestCase):
         self.assertEqual(accepted.status_code, 200)
         self.assertEqual(prepared.status_code, 200)
         self.assertEqual(prepared.data['fulfillment_status'], MerchantOrderFulfillment.STATUS_PREPARED)
+
+    def test_dashboard_returns_only_the_authenticated_merchants_live_records(self):
+        MerchantWallet.objects.create(merchant=self.merchant, balance='450.00')
+        MerchantLedgerEntry.objects.create(
+            merchant=self.merchant,
+            order=self.order,
+            entry_type=MerchantLedgerEntry.TYPE_EARNING,
+            amount='120.00',
+            description='Paid product sales',
+        )
+        other_user = User.objects.create_user(username='other_dashboard_owner', password='secret123', role='merchant')
+        other_merchant = MerchantProfile.objects.create(
+            user=other_user,
+            merchant_username='other-dashboard-owner',
+            business_name='Other Business',
+            phone='+254700000003',
+        )
+        other_shop = Shop.objects.create(
+            owner=other_merchant,
+            name='Other Business Shop',
+            slug='other-business-shop',
+        )
+        other_product = Product.objects.create(
+            shop=other_shop,
+            name='Other Business Product',
+            price='990.00',
+        )
+        other_order = Order.objects.create(
+            user=self.customer,
+            pickup_address='Other business',
+            dropoff_address='Customer',
+        )
+        ProductOrderItem.objects.create(
+            order=other_order,
+            product=other_product,
+            product_name=other_product.name,
+            unit_price='990.00',
+            quantity=1,
+        )
+        Payment.objects.create(
+            user=self.customer,
+            order_id=other_order.id,
+            amount='990.00',
+            phone_number='+254712345678',
+            status=Payment.STATUS_SUCCESS,
+        )
+        MerchantLedgerEntry.objects.create(
+            merchant=other_merchant,
+            entry_type=MerchantLedgerEntry.TYPE_EARNING,
+            amount='990.00',
+            description='Other business earnings',
+        )
+        self.client.force_authenticate(user=self.merchant_user)
+
+        response = self.client.get('/marketplace/merchant/dashboard/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['business']['name'], self.merchant.business_name)
+        self.assertEqual(response.data['wallet_balance'], '450.00')
+        self.assertEqual(Decimal(response.data['earnings_this_month']), Decimal('120.00'))
+        self.assertEqual(response.data['open_orders'], 1)
+        self.assertEqual(response.data['orders_to_prepare'], 1)
+        self.assertEqual(
+            [order['code'] for order in response.data['attention_orders']],
+            [self.order.code],
+        )
+        self.assertEqual(Decimal(response.data['weekly_earnings'][-1]['amount']), Decimal('120.00'))
+        self.assertEqual(
+            [entry['description'] for entry in response.data['recent_activity']],
+            ['Paid product sales'],
+        )
+
+    def test_dashboard_returns_setup_state_when_user_has_no_business_profile(self):
+        self.client.force_authenticate(user=self.customer)
+
+        response = self.client.get('/marketplace/merchant/dashboard/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, {'business': None})
+
+    def test_dashboard_requires_authentication(self):
+        response = self.client.get('/marketplace/merchant/dashboard/')
+
+        self.assertEqual(response.status_code, 401)
 
     def test_admin_can_select_merchants_and_view_read_only_dashboard(self):
         other_user = User.objects.create_user(username='other_dashboard_merchant', password='secret123', role='merchant')

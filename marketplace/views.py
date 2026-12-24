@@ -1,6 +1,9 @@
+from datetime import timedelta
+
 from django.utils.text import slugify
 from django.db import transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Exists, OuterRef, Q, Sum
+from django.db.models.functions import TruncDate
 from django.db.models import F
 from django.utils import timezone
 from django.conf import settings
@@ -69,6 +72,144 @@ class AdminMerchantDirectoryView(APIView):
             'id', 'business_name', 'merchant_username', 'status'
         )
         return Response({'merchants': list(merchants)})
+
+
+class MerchantDashboardView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        if _is_admin(request):
+            merchant, denied = _dashboard_merchant(request)
+            if denied:
+                return denied
+        else:
+            merchant = _merchant_for_request(request)
+            if merchant is None:
+                return Response({'business': None})
+
+        from orders.models import Order
+        from payments.models import Payment
+
+        now = timezone.now()
+        local_today = timezone.localdate(now)
+        month_start = local_today.replace(day=1)
+        earning_entries = MerchantLedgerEntry.objects.filter(
+            merchant=merchant,
+            entry_type=MerchantLedgerEntry.TYPE_EARNING,
+        )
+        month_earnings = earning_entries.filter(created_at__date__gte=month_start).aggregate(
+            total=Sum('amount'),
+        )['total'] or Decimal('0')
+
+        week_start = timezone.localtime(now).replace(
+            hour=0,
+            minute=0,
+            second=0,
+            microsecond=0,
+        ) - timedelta(days=6)
+        daily_earnings = {
+            row['day'].isoformat(): row['total']
+            for row in earning_entries.filter(created_at__gte=week_start)
+            .annotate(day=TruncDate('created_at'))
+            .values('day')
+            .annotate(total=Sum('amount'))
+        }
+        weekly_earnings = [
+            {
+                'date': (local_today - timedelta(days=offset)).isoformat(),
+                'amount': str(
+                    daily_earnings.get(
+                        (local_today - timedelta(days=offset)).isoformat(),
+                        Decimal('0'),
+                    )
+                ),
+            }
+            for offset in range(6, -1, -1)
+        ]
+
+        merchant_orders = Order.objects.filter(
+            product_order_items__product__shop__owner=merchant,
+        ).distinct()
+        active_orders = merchant_orders.exclude(status__in=['delivered', 'cancelled'])
+        orders_to_prepare = (
+            active_orders
+            .annotate(
+                is_paid=Exists(Payment.objects.filter(
+                    order_id=OuterRef('pk'),
+                    status=Payment.STATUS_SUCCESS,
+                )),
+                fulfillment_started=Exists(MerchantOrderFulfillment.objects.filter(
+                    merchant=merchant,
+                    order_id=OuterRef('pk'),
+                    status__in=[
+                        MerchantOrderFulfillment.STATUS_ACCEPTED,
+                        MerchantOrderFulfillment.STATUS_PREPARED,
+                    ],
+                )),
+            )
+            .filter(is_paid=True, fulfillment_started=False)
+            .order_by('-created_at')
+        )
+
+        attention_orders = []
+        for order in orders_to_prepare[:5].prefetch_related(
+            'product_order_items__product__shop',
+        ):
+            merchant_items = [
+                line for line in order.product_order_items.all()
+                if line.product.shop.owner_id == merchant.id
+            ]
+            attention_orders.append({
+                'id': order.id,
+                'code': order.code,
+                'status': order.status,
+                'created_at': order.created_at,
+                'total': str(sum(
+                    (line.unit_price * line.quantity for line in merchant_items),
+                    Decimal('0'),
+                )),
+                'items': [
+                    {'name': line.product_name, 'quantity': line.quantity}
+                    for line in merchant_items
+                ],
+            })
+
+        wallet = MerchantWallet.objects.filter(merchant=merchant).first()
+        activity = MerchantLedgerEntry.objects.filter(
+            merchant=merchant,
+        ).select_related('order').order_by('-created_at')[:8]
+
+        return Response({
+            'business': {
+                'name': merchant.business_name,
+                'username': merchant.merchant_username,
+                'status': merchant.status,
+                'is_verified': merchant.is_verified,
+                'shops': list(
+                    Shop.objects.filter(owner=merchant)
+                    .order_by('name')
+                    .values('name', 'slug')
+                ),
+            },
+            'currency': 'KES',
+            'wallet_balance': str(wallet.balance if wallet else Decimal('0')),
+            'earnings_this_month': str(month_earnings),
+            'open_orders': active_orders.count(),
+            'orders_to_prepare': orders_to_prepare.count(),
+            'weekly_earnings': weekly_earnings,
+            'attention_orders': attention_orders,
+            'recent_activity': [
+                {
+                    'id': entry.id,
+                    'type': entry.entry_type,
+                    'amount': str(entry.amount),
+                    'description': entry.description,
+                    'order_code': entry.order.code if entry.order_id else None,
+                    'created_at': entry.created_at,
+                }
+                for entry in activity
+            ],
+        })
 
 
 class MerchantOrdersView(APIView):
