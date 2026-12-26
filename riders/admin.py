@@ -1,5 +1,11 @@
 from django.contrib import admin
+from api.admin_actions import make_boolean_status_actions
 from .models import RiderProfile, RiderLocation, RiderWallet, RiderLedgerEntry, WithdrawalRequest
+
+activate_rider_profiles, deactivate_rider_profiles = make_boolean_status_actions(
+    "is_active", "rider profiles"
+)
+
 
 @admin.register(RiderProfile)
 class RiderProfileAdmin(admin.ModelAdmin):
@@ -7,6 +13,7 @@ class RiderProfileAdmin(admin.ModelAdmin):
     search_fields = ("display_name", "user__username", "phone", "vehicle_reg")
     list_filter = ("vehicle_type", "is_active")
     readonly_fields = ("created_at", "updated_at")
+    actions = ["delete_selected", activate_rider_profiles, deactivate_rider_profiles]
 
 @admin.register(RiderLocation)
 class RiderLocationAdmin(admin.ModelAdmin):

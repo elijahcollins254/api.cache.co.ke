@@ -1,16 +1,12 @@
 from django.contrib import admin
 from django.utils.text import slugify
+from api.admin_actions import make_boolean_status_actions
 from .models import ServiceCategory, Service
 
-
-@admin.action(description="Activate selected services")
-def activate_services(modeladmin, request, queryset):
-    queryset.update(is_active=True)
-
-
-@admin.action(description="Deactivate selected services")
-def deactivate_services(modeladmin, request, queryset):
-    queryset.update(is_active=False)
+activate_service_categories, deactivate_service_categories = make_boolean_status_actions(
+    "is_active", "service categories"
+)
+activate_services, deactivate_services = make_boolean_status_actions("is_active", "services")
 
 
 @admin.register(ServiceCategory)
@@ -20,6 +16,7 @@ class ServiceCategoryAdmin(admin.ModelAdmin):
     search_fields = ("name", "description")
     ordering = ("name",)
     readonly_fields = ("slug", "created_at", "updated_at")
+    actions = ["delete_selected", activate_service_categories, deactivate_service_categories]
     
     def save_model(self, request, obj, form, change):
         if not obj.slug:

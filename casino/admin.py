@@ -1,5 +1,26 @@
 from django.contrib import admin
+from django.contrib import messages
+from api.admin_actions import make_boolean_status_actions
 from .models import GameWallet, GameTransaction, SpinAlgorithmConfiguration
+
+
+@admin.action(description="Activate selected algorithm (select one)")
+def activate_algorithm(modeladmin, request, queryset):
+    if queryset.count() != 1:
+        modeladmin.message_user(
+            request,
+            "Select exactly one algorithm configuration to activate.",
+            level=messages.ERROR,
+        )
+        return
+
+    algorithm = queryset.get()
+    algorithm.is_active = True
+    algorithm.save()
+    modeladmin.message_user(request, f"Activated {algorithm.name}.")
+
+
+deactivate_algorithms = make_boolean_status_actions("is_active", "algorithm configurations")[1]
 
 
 @admin.register(SpinAlgorithmConfiguration)
@@ -8,6 +29,7 @@ class SpinAlgorithmConfigurationAdmin(admin.ModelAdmin):
     list_filter = ('is_active', 'algorithm_key', 'created_at')
     search_fields = ('name', 'description')
     readonly_fields = ('created_at', 'updated_at')
+    actions = ["delete_selected", activate_algorithm, deactivate_algorithms]
     
     fieldsets = (
         ('Algorithm Configuration', {

@@ -1,22 +1,17 @@
 from django.contrib import admin
 from django.db.models import Count
 
+from api.admin_actions import make_boolean_status_actions
 from .models import MerchantProfile, Product, ProductCategory, Shop, ShopCategory
 
 
-@admin.action(description='Activate selected products')
-def activate_products(modeladmin, request, queryset):
-    queryset.update(is_active=True)
-
-
-@admin.action(description='Deactivate selected products')
-def deactivate_products(modeladmin, request, queryset):
-    queryset.update(is_active=False)
-
-
-@admin.action(description='Deactivate selected product categories')
-def deactivate_product_categories(modeladmin, request, queryset):
-    queryset.update(is_active=False)
+activate_products, deactivate_products = make_boolean_status_actions("is_active", "products")
+activate_product_categories, deactivate_product_categories = make_boolean_status_actions(
+    "is_active", "product categories"
+)
+activate_shop_categories, deactivate_shop_categories = make_boolean_status_actions(
+    "is_active", "shop categories"
+)
 
 
 @admin.register(MerchantProfile)
@@ -32,6 +27,7 @@ class ShopCategoryAdmin(admin.ModelAdmin):
     list_filter = ('is_active',)
     search_fields = ('name', 'description')
     prepopulated_fields = {'slug': ('name',)}
+    actions = ["delete_selected", activate_shop_categories, deactivate_shop_categories]
 
 
 @admin.register(ProductCategory)
@@ -40,7 +36,7 @@ class ProductCategoryAdmin(admin.ModelAdmin):
     list_filter = ('is_active', 'featured_on_homepage')
     search_fields = ('name', 'description')
     prepopulated_fields = {'slug': ('name',)}
-    actions = [deactivate_product_categories]
+    actions = [activate_product_categories, deactivate_product_categories]
 
     def get_queryset(self, request):
         return super().get_queryset(request).annotate(product_count=Count('products'))
