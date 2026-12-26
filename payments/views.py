@@ -4,7 +4,7 @@ import logging
 import os
 from urllib.parse import quote
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Q, Sum
@@ -1403,7 +1403,7 @@ class MpesaSTKPushView(views.APIView):
             logger.error(f"  - Consumer Secret: {repr(config['consumer_secret'][:20] if config['consumer_secret'] else 'NOT SET')}...")
             raise Exception(f'Failed to get access token: {str(e)}')
 
-    def _initiate_stk_push(self, access_token, amount, phone, order_id):
+    def _initiate_stk_push(self, access_token, amount, phone, order_id, transaction_desc=None):
         """Send STK Push request to Daraja API."""
         config = self._get_mpesa_config()
         url = config['stk_push_url']
@@ -1435,7 +1435,7 @@ class MpesaSTKPushView(views.APIView):
             "PhoneNumber": formatted_phone,
             "CallBackURL": settings.MPESA_CALLBACK_URL,
             "AccountReference": order_id,
-            "TransactionDesc": f"cache Order {order_id}"
+            "TransactionDesc": transaction_desc or f"cache Order {order_id}"
         }
         
         logger.info(f"Initiating STK Push to {formatted_phone} for amount {amount} KES")
@@ -1536,6 +1536,95 @@ class MpesaSTKPushView(views.APIView):
             raise Exception(f'Failed to query transaction status: {str(e)}')
 
 
+class BillingPromptView(views.APIView):
+    """Send an authenticated merchant billing request through M-Pesa STK."""
+    authentication_classes = [TokenAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        from marketplace.models import MerchantProfile
+
+        merchant = MerchantProfile.objects.filter(user=request.user).first()
+        if merchant is None:
+            return Response(
+                {'detail': 'A merchant business profile is required to send billing prompts.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        phone_input = request.data.get('phone')
+        if not isinstance(phone_input, str):
+            return Response({'detail': 'A valid Kenyan phone number is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        phone_digits = ''.join(character for character in phone_input if character.isdigit())
+        if phone_digits.startswith('0') and len(phone_digits) == 10:
+            phone = f'254{phone_digits[1:]}'
+        elif phone_digits.startswith('254') and len(phone_digits) == 12:
+            phone = phone_digits
+        else:
+            return Response({'detail': 'Invalid phone number. Use format: 254712345678 or 0712345678'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            amount_decimal = Decimal(str(request.data.get('amount')))
+        except (InvalidOperation, TypeError, ValueError):
+            return Response({'detail': 'Enter a valid amount.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not amount_decimal.is_finite() or amount_decimal < 1 or amount_decimal != amount_decimal.to_integral_value():
+            return Response({'detail': 'Amount must be a whole number of at least KES 1.'}, status=status.HTTP_400_BAD_REQUEST)
+        amount = int(amount_decimal)
+
+        details = request.data.get('details', '')
+        if not isinstance(details, str) or len(details) > 250:
+            return Response({'detail': 'Details must be 250 characters or fewer.'}, status=status.HTTP_400_BAD_REQUEST)
+        details = details.strip()
+
+        stk_service = MpesaSTKPushView()
+        try:
+            if not settings.MPESA_CONSUMER_KEY or not settings.MPESA_CONSUMER_SECRET:
+                return Response(
+                    {'detail': 'M-Pesa payments are not configured.'},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+            access_token = stk_service._get_access_token()
+            checkout = stk_service._initiate_stk_push(
+                access_token,
+                amount,
+                phone,
+                merchant.paybill_account_number,
+                transaction_desc=(details or 'Cache billing')[:13],
+            )
+            checkout_request_id = checkout.get('CheckoutRequestID')
+            if not checkout_request_id:
+                raise ValueError('M-Pesa did not return a checkout request ID.')
+
+            payment = Payment.objects.create(
+                user=request.user,
+                amount=amount,
+                phone_number=phone,
+                provider='mpesa',
+                provider_reference=checkout_request_id,
+                status=Payment.STATUS_PENDING,
+                raw_payload={
+                    'order_reference': merchant.paybill_account_number,
+                    'is_game_wallet': False,
+                    'is_billing_prompt': True,
+                    'merchant_id': merchant.pk,
+                    'business_name': merchant.business_name,
+                    'details': details,
+                },
+            )
+            payment.mark_initiated(provider_reference=checkout_request_id)
+            return Response({
+                'status': 'success',
+                'message': f'M-Pesa prompt sent to {phone}. Ask the customer to enter their PIN.',
+                'checkout_request_id': checkout_request_id,
+                'business_name': merchant.business_name,
+                'amount': amount,
+            }, status=status.HTTP_200_OK)
+        except Exception as error:
+            logger.error('Error initiating merchant billing prompt: %s', error, exc_info=True)
+            return Response(
+                {'detail': f'Could not send the M-Pesa prompt: {error}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
 
 class MpesaCallbackView(views.APIView):
     """Handle M-Pesa callback notifications."""
@@ -1623,6 +1712,12 @@ class MpesaCallbackView(views.APIView):
                         except Exception as e:
                             logger.error(f"Error updating game wallet: {str(e)}", exc_info=True)
                     
+                    elif (
+                        not is_share_investment
+                        and (payment.raw_payload or {}).get('is_billing_prompt', False)
+                    ):
+                        logger.info(f"Merchant billing payment confirmed: {checkout_request_id}")
+
                     elif not is_share_investment:
                         # Update order's payment_method to reflect M-Pesa
                         order_reference = (payment.raw_payload or {}).get('order_reference')

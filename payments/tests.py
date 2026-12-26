@@ -6,6 +6,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from bnpl.models import BNPLAccount
+from marketplace.models import MerchantProfile
 from orders.models import Order
 from payments.models import Payment
 from payments.views import get_order_payment_progress, release_expired_boost_checkout
@@ -151,3 +152,73 @@ class PaymentEndpointTests(TestCase):
         self.assertEqual(response.status_code, 201)
         self.assertTrue(response.data['is_enrolled'])
         self.assertTrue(BNPLAccount.objects.get(user=self.customer).is_active)
+
+
+class BillingPromptEndpointTests(TestCase):
+    def setUp(self):
+        self.merchant_user = User.objects.create_user(
+            username='billing_merchant',
+            password='secret123',
+            role='merchant',
+            phone='0712345678',
+        )
+        self.merchant = MerchantProfile.objects.create(
+            user=self.merchant_user,
+            merchant_username='billing-merchant',
+            business_name='Northstar Electronics',
+            phone='0712345678',
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.merchant_user)
+
+    def test_billing_prompt_uses_business_account_and_persists_optional_details(self):
+        with (
+            self.settings(MPESA_CONSUMER_KEY='test-key', MPESA_CONSUMER_SECRET='test-secret'),
+            patch('payments.views.MpesaSTKPushView._get_access_token', return_value='test-token'),
+            patch(
+                'payments.views.MpesaSTKPushView._initiate_stk_push',
+                return_value={'CheckoutRequestID': 'ws_CO_billing'},
+            ) as initiate_stk_push,
+        ):
+            response = self.client.post(
+                '/payments/mpesa/billing-prompt/',
+                {
+                    'phone': '0712345678',
+                    'amount': 2500,
+                    'details': 'Invoice 104 for television setup',
+                },
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['business_name'], self.merchant.business_name)
+        initiate_stk_push.assert_called_once_with(
+            'test-token',
+            2500,
+            '254712345678',
+            self.merchant.paybill_account_number,
+            transaction_desc='Invoice 104 f',
+        )
+        payment = Payment.objects.get(provider_reference='ws_CO_billing')
+        self.assertEqual(payment.user, self.merchant_user)
+        self.assertEqual(payment.raw_payload['merchant_id'], self.merchant.id)
+        self.assertTrue(payment.raw_payload['is_billing_prompt'])
+        self.assertFalse(payment.raw_payload['is_game_wallet'])
+        self.assertEqual(payment.raw_payload['details'], 'Invoice 104 for television setup')
+
+    def test_billing_prompt_requires_a_merchant_profile(self):
+        customer = User.objects.create_user(
+            username='billing_customer',
+            password='secret123',
+            role='customer',
+            phone='0712345679',
+        )
+        self.client.force_authenticate(user=customer)
+
+        response = self.client.post(
+            '/payments/mpesa/billing-prompt/',
+            {'phone': '0712345678', 'amount': 100},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 403)
