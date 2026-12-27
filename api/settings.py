@@ -108,6 +108,7 @@ INSTALLED_APPS = [
     'marketplace',
     'orders',
     'notifications',
+    'study',
     'payments',
     'bnpl',
     'riders',

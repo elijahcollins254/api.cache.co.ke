@@ -23,6 +23,7 @@ urlpatterns = [
     path('services/', include('services.urls')),
     path('marketplace/', include('marketplace.urls')),
     path('notifications/', include('notifications.urls')),
+    path('study/', include('study.urls')),
     path('payments/', include('payments.urls')),
     path('riders/', include('riders.urls')),
     path('offers/', include('offers.urls')),
