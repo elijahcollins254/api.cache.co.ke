@@ -15,6 +15,10 @@ Including another URLconf
 """
 from django.contrib import admin
 from django.urls import path, include
+from orders.voice_views import (
+    SautikitCallEventsView,
+    VapiIncomingCustomerContextView,
+)
 
 urlpatterns = [
     path('admin/', admin.site.urls),
@@ -32,4 +36,14 @@ urlpatterns = [
     path('casino/', include('casino.urls')),
     path('analytics/', include('analytics.urls')),
     path('uploads/', include('uploads.urls')),
+    path(
+        'webhooks/sautikit/events/<str:webhook_secret>/',
+        SautikitCallEventsView.as_view(),
+        name='sautikit-call-events',
+    ),
+    path(
+        'voice/incoming-customer-context/',
+        VapiIncomingCustomerContextView.as_view(),
+        name='vapi-incoming-customer-context',
+    ),
 ]

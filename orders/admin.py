@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Order
+from .models import IncomingCallSession, Order
 
 @admin.action(description="Mark selected orders as Ready")
 def make_ready(modeladmin, request, queryset):
@@ -58,3 +58,32 @@ class OrderAdmin(admin.ModelAdmin):
         return "No services"
     services_display_readonly.short_description = "Services"
     services_display_readonly.allow_tags = True
+
+
+@admin.register(IncomingCallSession)
+class IncomingCallSessionAdmin(admin.ModelAdmin):
+    list_display = (
+        'sautikit_session_id',
+        'caller_number_e164',
+        'call_state',
+        'call_status',
+        'customer_lookup_status',
+        'is_active',
+        'created_at',
+    )
+    list_filter = (
+        'direction',
+        'call_status',
+        'customer_lookup_status',
+        'is_active',
+        'created_at',
+    )
+    search_fields = (
+        'sautikit_session_id',
+        'caller_number_e164',
+        'customer__username',
+        'customer__phone',
+    )
+    readonly_fields = ('created_at', 'updated_at')
+    ordering = ('-created_at',)
+    list_per_page = 50

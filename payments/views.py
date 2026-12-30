@@ -3,16 +3,16 @@ import base64
 import logging
 import os
 from urllib.parse import quote
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from django.conf import settings
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 from rest_framework import views, viewsets, permissions, status
 from rest_framework.response import Response
 from rest_framework.decorators import action
-from .models import Payment, TradeIn
+from .models import AIWallet, AIWalletTransaction, Payment, TradeIn
 from bnpl.models import BNPLAccount as BNPLUser
 from bnpl.services import (
     notify_boost_limit_increased,
@@ -22,7 +22,17 @@ from bnpl.services import (
     refresh_credit_limit,
 )
 from .serializers import BNPLUserSerializer, TradeInSerializer
-from orders.models import Order
+from orders.models import IncomingCallSession, Order
+from orders.active_call_context import get_active_incoming_sessions
+from orders.voice_integration import (
+    SautikitCallEndedError,
+    SautikitCallVerificationError,
+    SautikitVerificationUnavailable,
+    normalize_kenyan_phone_number,
+    verify_sautikit_call,
+)
+from services.vapi_auth import VapiServerSecretAuthentication
+from users.models import format_phone_number
 
 from rest_framework.authentication import TokenAuthentication
 from rest_framework.permissions import IsAuthenticated
@@ -30,6 +40,10 @@ from rest_framework.permissions import IsAuthenticated
 logger = logging.getLogger(__name__)
 
 BOOST_CHECKOUT_TIMEOUT_MINUTES = 15
+
+
+class MpesaIntegrationError(Exception):
+    pass
 
 
 def create_paid_guest_account(order, payment_phone):
@@ -1372,36 +1386,28 @@ class MpesaSTKPushView(views.APIView):
         """Get access token from Safaricom Daraja API."""
         config = self._get_mpesa_config()
         url = config['oauth_url']
-        
-        logger.info(f"Requesting access token from {url}")
-        logger.info(f"Consumer Key (first 20 chars): {config['consumer_key'][:20] if config['consumer_key'] else 'NOT SET'}")
-        
+
         try:
             response = requests.get(
                 url,
                 auth=(config['consumer_key'], config['consumer_secret']),
                 timeout=10
             )
-            logger.info(f"OAuth Response status: {response.status_code}")
-            logger.info(f"OAuth Response body: {response.text}")
-            
             response.raise_for_status()
             token = response.json()['access_token']
-            logger.info(f"✓ Access token obtained successfully (length: {len(token)})")
-            logger.info(f"Access token (first 20 chars): {token[:20]}...")
             return token
         except requests.exceptions.RequestException as e:
-            # Log detailed response information
-            if hasattr(e, 'response') and e.response is not None:
-                logger.error(f"Failed to get access token: HTTP {e.response.status_code}")
-                logger.error(f"Response body: {e.response.text}")
-                logger.error(f"Response headers: {dict(e.response.headers)}")
-            else:
-                logger.error(f"Failed to get access token: {str(e)}")
-            logger.error(f"Credentials issue check:")
-            logger.error(f"  - Consumer Key: {repr(config['consumer_key'][:50] if config['consumer_key'] else 'NOT SET')}...")
-            logger.error(f"  - Consumer Secret: {repr(config['consumer_secret'][:20] if config['consumer_secret'] else 'NOT SET')}...")
-            raise Exception(f'Failed to get access token: {str(e)}')
+            logger.error(
+                'M-Pesa OAuth request failed error_type=%s',
+                type(e).__name__,
+            )
+            raise MpesaIntegrationError(
+                'Failed to obtain M-Pesa access token.'
+            ) from e
+        except (KeyError, ValueError) as e:
+            raise MpesaIntegrationError(
+                'M-Pesa returned an invalid OAuth response.'
+            ) from e
 
     def _initiate_stk_push(self, access_token, amount, phone, order_id, transaction_desc=None):
         """Send STK Push request to Daraja API."""
@@ -1438,32 +1444,23 @@ class MpesaSTKPushView(views.APIView):
             "TransactionDesc": transaction_desc or f"cache Order {order_id}"
         }
         
-        logger.info(f"Initiating STK Push to {formatted_phone} for amount {amount} KES")
-        logger.info(f"STK Push URL: {url}")
-        logger.info(f"STK Push Authorization header: Bearer {access_token[:20]}...")
-        logger.info(f"STK Push payload: {payload}")
-        
         try:
             response = requests.post(url, json=payload, headers=headers, timeout=10)
-            logger.info(f"STK Push response status: {response.status_code}")
-            logger.info(f"STK Push response body: {response.text}")
-            logger.info(f"STK Push response headers: {dict(response.headers)}")
-            
-            if response.status_code != 200:
-                logger.error(f"STK Push returned non-200 status: {response.status_code}")
-                logger.error(f"Full response: {response.text}")
-            
             response.raise_for_status()
             result = response.json()
-            logger.info(f"STK Push successful. CheckoutRequestID: {result.get('CheckoutRequestID')}")
             return result
         except requests.exceptions.RequestException as e:
-            logger.error(f"STK push request exception: {str(e)}")
-            if hasattr(e, 'response') and e.response is not None:
-                logger.error(f"Response status: {e.response.status_code}")
-                logger.error(f"Response text: {e.response.text}")
-                logger.error(f"Response content type: {e.response.headers.get('content-type')}")
-            raise Exception(f'STK push failed: {str(e)}')
+            logger.error(
+                'M-Pesa STK request failed error_type=%s',
+                type(e).__name__,
+            )
+            raise MpesaIntegrationError(
+                'M-Pesa STK request failed.'
+            ) from e
+        except ValueError as e:
+            raise MpesaIntegrationError(
+                'M-Pesa returned an invalid STK response.'
+            ) from e
 
     @staticmethod
     def _encode_password(shortcode, passkey, timestamp):
@@ -1507,17 +1504,15 @@ class MpesaSTKPushView(views.APIView):
                 "CheckoutRequestID": checkout_request_id
             }
             
-            logger.info(f"Querying M-Pesa for STK Push status: {checkout_request_id}")
-            logger.info(f"Query URL: {url}")
-            
             response = requests.post(url, json=payload, headers=headers, timeout=10)
             
             if response.status_code == 200:
                 result = response.json()
                 result_code = result.get('ResultCode', result.get('resultCode'))
-                logger.info(f"M-Pesa query response for {checkout_request_id}: ResultCode={result_code}")
-                logger.info(f"Full response: {result}")
-                
+                logger.info(
+                    'M-Pesa transaction query completed result_code=%s',
+                    result_code,
+                )
                 return {
                     'result_code': str(result_code),
                     'result_desc': result.get('ResultDesc', result.get('resultDesc', '')),
@@ -1525,15 +1520,28 @@ class MpesaSTKPushView(views.APIView):
                     'raw_response': result
                 }
             else:
-                logger.warning(f"M-Pesa query returned status {response.status_code}: {response.text}")
+                logger.warning(
+                    'M-Pesa transaction query failed http_status=%s',
+                    response.status_code,
+                )
                 return {
                     'result_code': str(response.status_code),
                     'result_desc': f'HTTP {response.status_code}',
                     'checkout_request_id': checkout_request_id
                 }
-        except Exception as e:
-            logger.error(f"Error querying M-Pesa transaction status: {str(e)}", exc_info=True)
-            raise Exception(f'Failed to query transaction status: {str(e)}')
+        except (
+            requests.RequestException,
+            MpesaIntegrationError,
+            ValueError,
+            KeyError,
+        ) as error:
+            logger.error(
+                'M-Pesa transaction query raised error_type=%s',
+                type(error).__name__,
+            )
+            raise MpesaIntegrationError(
+                'Failed to query M-Pesa transaction status.'
+            ) from error
 
 
 class BillingPromptView(views.APIView):
@@ -1626,6 +1634,302 @@ class BillingPromptView(views.APIView):
             )
 
 
+class AIWalletView(views.APIView):
+    authentication_classes = [TokenAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        wallet, _created = AIWallet.objects.get_or_create(user=request.user)
+        return Response({
+            'balance': str(wallet.balance),
+            'currency': 'KES',
+            'rate_kes_per_minute': str(
+                settings.CACHE_AI_RATE_KES_PER_MINUTE
+            ),
+        })
+
+
+class AIVoiceWalletTopUpView(views.APIView):
+    authentication_classes = [VapiServerSecretAuthentication]
+    permission_classes = [permissions.IsAuthenticated]
+
+    @transaction.atomic
+    def post(self, request):
+        if request.data.get('customer_confirmed') is not True:
+            return Response(
+                {'error': 'customer_confirmation_required'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            amount_decimal = Decimal(str(request.data.get('amount')))
+        except (InvalidOperation, TypeError, ValueError):
+            return Response(
+                {'detail': 'Enter a valid whole-number top-up amount in KES.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if (
+            not amount_decimal.is_finite()
+            or amount_decimal != amount_decimal.to_integral_value()
+            or not Decimal('1') <= amount_decimal <= Decimal('250000')
+        ):
+            return Response(
+                {'detail': 'Top-up amount must be a whole number from KES 1 to KES 250,000.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        amount = int(amount_decimal)
+
+        try:
+            active_sessions = get_active_incoming_sessions()
+        except DatabaseError as error:
+            logger.error(
+                'Could not load active call for AI wallet top-up error_type=%s',
+                type(error).__name__,
+            )
+            return Response(
+                {'error': 'active_call_lookup_unavailable'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        if not active_sessions:
+            return Response(
+                {'error': 'no_active_call'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if len(active_sessions) != 1:
+            return Response(
+                {'error': 'ambiguous_active_calls'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        session = active_sessions[0]
+        try:
+            session = IncomingCallSession.objects.select_for_update(
+            ).select_related('customer').get(pk=session.pk)
+        except IncomingCallSession.DoesNotExist:
+            return Response(
+                {'error': 'no_active_call'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if (
+            session.is_active is not True
+            or session.call_ended_at is not None
+            or session.context_expires_at <= timezone.now()
+        ):
+            return Response(
+                {'error': 'no_active_call'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        try:
+            caller_number, _destination = verify_sautikit_call(session)
+        except SautikitCallEndedError:
+            return Response(
+                {'error': 'no_active_call'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        except SautikitCallVerificationError:
+            return Response(
+                {'error': 'call_verification_failed'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        except SautikitVerificationUnavailable:
+            return Response(
+                {'error': 'call_verification_unavailable'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        customer = session.customer
+        if (
+            customer is None
+            or session.customer_lookup_status != 'complete'
+            or not caller_number
+        ):
+            return Response(
+                {'error': 'registered_caller_required'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        registered_phone = normalize_kenyan_phone_number(
+            customer.phone or ''
+        )
+        if (
+            not registered_phone
+            or registered_phone['digits'] != caller_number['digits']
+        ):
+            return Response(
+                {'error': 'caller_must_match_registered_phone'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        supplied_phone = request.data.get('phone_number')
+        if supplied_phone is not None:
+            supplied_number = normalize_kenyan_phone_number(supplied_phone)
+            if (
+                not supplied_number
+                or supplied_number['digits'] != caller_number['digits']
+            ):
+                return Response(
+                    {'error': 'phone_number_must_match_verified_caller'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        payment_phone = caller_number['digits']
+
+        if not settings.MPESA_CONSUMER_KEY or not settings.MPESA_CONSUMER_SECRET:
+            return Response(
+                {'detail': 'M-Pesa payments are not configured.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        pending_payment = Payment.objects.filter(
+            user=customer,
+            status__in=[Payment.STATUS_PENDING, Payment.STATUS_INITIATED],
+            initiated_at__gte=timezone.now() - timedelta(minutes=15),
+            raw_payload__is_ai_wallet_topup=True,
+            raw_payload__sautikit_session_id=session.sautikit_session_id,
+        ).first()
+        if pending_payment:
+            if pending_payment.amount != amount_decimal:
+                return Response(
+                    {
+                        'error': 'top_up_already_pending',
+                        'checkout_request_id': pending_payment.provider_reference,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return Response({
+                'status': 'pending',
+                'message': 'An M-Pesa prompt is already pending for this call.',
+                'checkout_request_id': pending_payment.provider_reference,
+                'amount': amount,
+            }, status=status.HTTP_202_ACCEPTED)
+
+        stk_service = MpesaSTKPushView()
+        try:
+            access_token = stk_service._get_access_token()
+            stk_response = stk_service._initiate_stk_push(
+                access_token,
+                amount,
+                payment_phone,
+                'CACHEAI',
+                transaction_desc='Cache AI topup',
+            )
+            checkout_request_id = stk_response.get('CheckoutRequestID')
+            if not checkout_request_id:
+                raise ValueError('M-Pesa did not return a checkout request ID.')
+
+            payment = Payment.objects.create(
+                user=customer,
+                amount=amount_decimal,
+                phone_number=payment_phone,
+                provider='mpesa',
+                provider_reference=checkout_request_id,
+                status=Payment.STATUS_PENDING,
+                raw_payload={
+                    'order_reference': 'CACHEAI',
+                    'is_game_wallet': False,
+                    'is_ai_wallet_topup': True,
+                    'sautikit_session_id': session.sautikit_session_id,
+                },
+            )
+            payment.mark_initiated(provider_reference=checkout_request_id)
+        except (MpesaIntegrationError, ValueError, KeyError) as error:
+            logger.error(
+                'AI wallet STK initiation failed error_type=%s',
+                type(error).__name__,
+            )
+            return Response(
+                {'detail': 'Could not send the M-Pesa prompt.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        _wallet, _created = AIWallet.objects.get_or_create(user=customer)
+        return Response({
+            'status': 'initiated',
+            'message': 'M-Pesa prompt sent to the verified caller number.',
+            'checkout_request_id': payment.provider_reference,
+            'amount': amount,
+            'phone_number': f'254*****{payment_phone[-3:]}',
+        }, status=status.HTTP_202_ACCEPTED)
+
+
+@transaction.atomic
+def finalize_ai_wallet_topup(payment, callback_data):
+    payment = Payment.objects.select_for_update().get(pk=payment.pk)
+    if payment.status == Payment.STATUS_SUCCESS:
+        return 'success'
+    if not (payment.raw_payload or {}).get('is_ai_wallet_topup'):
+        return 'rejected'
+    if not isinstance(callback_data, dict):
+        return 'rejected'
+
+    callback = callback_data.get('Body', {}).get('stkCallback', {})
+    callback_items = callback.get('CallbackMetadata', {}).get('Item', [])
+    callback_values = {
+        item.get('Name'): item.get('Value')
+        for item in callback_items
+        if isinstance(item, dict)
+    }
+    try:
+        callback_amount = Decimal(str(callback_values.get('Amount')))
+    except (InvalidOperation, TypeError, ValueError):
+        callback_amount = None
+    callback_phone = normalize_kenyan_phone_number(
+        str(callback_values.get('PhoneNumber') or '')
+    )
+    expected_phone = normalize_kenyan_phone_number(payment.phone_number)
+    receipt = callback_values.get('MpesaReceiptNumber')
+    if (
+        payment.user is None
+        or callback_amount != payment.amount
+        or not callback_phone
+        or not expected_phone
+        or callback_phone['digits'] != expected_phone['digits']
+        or not isinstance(receipt, str)
+        or not receipt.strip()
+    ):
+        payment.mark_failed(
+            payload=callback_data,
+            note='AI wallet callback did not match the payment.',
+        )
+        logger.warning(
+            'AI wallet M-Pesa callback rejected payment_id=%s',
+            payment.pk,
+        )
+        return 'rejected'
+
+    verification = MpesaSTKPushView()._query_transaction_status(
+        payment.provider_reference
+    )
+    if verification.get('result_code') != '0':
+        return 'pending'
+
+    payment.raw_payload = {
+        key: value
+        for key, value in (payment.raw_payload or {}).items()
+        if key != 'pending_ai_wallet_callback'
+    }
+    payment.save(update_fields=['raw_payload', 'updated_at'])
+    payment.mark_success(payload=callback_data)
+    wallet, _created = AIWallet.objects.get_or_create(user=payment.user)
+    wallet = AIWallet.objects.select_for_update().get(pk=wallet.pk)
+    if not AIWalletTransaction.objects.filter(payment=payment).exists():
+        wallet.balance += payment.amount
+        wallet.save(update_fields=['balance', 'updated_at'])
+        AIWalletTransaction.objects.create(
+            wallet=wallet,
+            transaction_type=AIWalletTransaction.TOP_UP,
+            amount=payment.amount,
+            balance_after=wallet.balance,
+            payment=payment,
+            description='M-Pesa AI wallet top-up',
+        )
+    logger.info(
+        'AI wallet top-up confirmed payment_id=%s amount=%s',
+        payment.pk,
+        payment.amount,
+    )
+    return 'success'
+
+
 class MpesaCallbackView(views.APIView):
     """Handle M-Pesa callback notifications."""
     permission_classes = []  # Allow unauthenticated access for M-Pesa callbacks
@@ -1644,7 +1948,9 @@ class MpesaCallbackView(views.APIView):
             # Update payment status
             if checkout_request_id:
                 try:
-                    payment = Payment.objects.get(provider_reference=checkout_request_id)
+                    payment = Payment.objects.select_for_update().get(
+                        provider_reference=checkout_request_id
+                    )
                 except Payment.DoesNotExist:
                     logger.warning(f"Payment not found for CheckoutRequestID: {checkout_request_id}")
                     return Response({'status': 'success'})
@@ -1653,6 +1959,27 @@ class MpesaCallbackView(views.APIView):
                     return Response({'status': 'success'})
 
                 if result_code == 0:
+                    if (payment.raw_payload or {}).get('is_ai_wallet_topup'):
+                        try:
+                            result = finalize_ai_wallet_topup(payment, data)
+                        except MpesaIntegrationError:
+                            result = 'pending'
+                        if result == 'pending':
+                            payment.refresh_from_db()
+                            payment.raw_payload = {
+                                **(payment.raw_payload or {}),
+                                'pending_ai_wallet_callback': data,
+                            }
+                            payment.save(update_fields=[
+                                'raw_payload',
+                                'updated_at',
+                            ])
+                            return Response(
+                                {'status': 'verification_pending'},
+                                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            )
+                        return Response({'status': 'success'})
+
                     payment.mark_success(payload=data)
                     logger.info(f"Payment marked as success: {checkout_request_id}")
 

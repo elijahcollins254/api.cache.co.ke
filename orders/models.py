@@ -481,6 +481,73 @@ class Order(models.Model):
         ]
 
 
+class IncomingCallSession(models.Model):
+    LOOKUP_STATUS_CHOICES = [
+        ('pending', 'Pending lookup'),
+        ('complete', 'Lookup complete'),
+        ('not_found', 'Customer not found'),
+        ('invalid', 'Invalid caller number'),
+        ('failed', 'Lookup failed'),
+    ]
+
+    sautikit_session_id = models.CharField(max_length=100, unique=True)
+    original_caller_number = models.CharField(max_length=40, blank=True)
+    caller_number_e164 = models.CharField(max_length=16, blank=True, db_index=True)
+    caller_number_local = models.CharField(max_length=16, blank=True)
+    called_number = models.CharField(max_length=40, blank=True)
+    client_dialed_number = models.CharField(max_length=40, blank=True)
+    direction = models.CharField(max_length=12, default='inbound')
+    call_state = models.CharField(max_length=40, blank=True)
+    call_status = models.CharField(max_length=20, default='ringing')
+    is_active = models.BooleanField(null=True, blank=True)
+    call_started_at = models.DateTimeField(null=True, blank=True)
+    call_ended_at = models.DateTimeField(null=True, blank=True)
+    customer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='incoming_call_sessions',
+    )
+    customer_lookup_status = models.CharField(
+        max_length=16,
+        choices=LOOKUP_STATUS_CHOICES,
+        default='pending',
+    )
+    orders = models.ManyToManyField(
+        Order,
+        blank=True,
+        related_name='incoming_call_sessions',
+    )
+    provider_verified_at = models.DateTimeField(null=True, blank=True)
+    billed_duration_seconds = models.PositiveIntegerField(null=True, blank=True)
+    usage_cost = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    usage_settled_at = models.DateTimeField(null=True, blank=True)
+    context_expires_at = models.DateTimeField(db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=['customer_lookup_status', 'context_expires_at'],
+                name='cache_call_lookup_exp_idx',
+            ),
+            models.Index(
+                fields=['direction', 'is_active', 'context_expires_at'],
+                name='cache_call_active_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return self.sautikit_session_id
+
+
 class OrderReview(models.Model):
     order = models.OneToOneField(Order, on_delete=models.CASCADE, related_name='review')
     customer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='order_reviews')

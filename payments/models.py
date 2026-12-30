@@ -86,6 +86,77 @@ class Payment(models.Model):
         self.save(update_fields=['status', 'completed_at', 'raw_payload', 'notes', 'updated_at'])
 
 
+class AIWallet(models.Model):
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='ai_wallet',
+    )
+    balance = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f'AI wallet for {self.user_id}'
+
+
+class AIWalletTransaction(models.Model):
+    TOP_UP = 'top_up'
+    CALL_USAGE = 'call_usage'
+    TRANSACTION_TYPES = [
+        (TOP_UP, 'Top up'),
+        (CALL_USAGE, 'AI call usage'),
+    ]
+
+    wallet = models.ForeignKey(
+        AIWallet,
+        on_delete=models.CASCADE,
+        related_name='transactions',
+    )
+    transaction_type = models.CharField(
+        max_length=16,
+        choices=TRANSACTION_TYPES,
+    )
+    amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        help_text='Positive for top-ups and negative for usage.',
+    )
+    balance_after = models.DecimalField(max_digits=12, decimal_places=2)
+    payment = models.OneToOneField(
+        Payment,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='ai_wallet_transaction',
+    )
+    call_session = models.OneToOneField(
+        'orders.IncomingCallSession',
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='ai_wallet_transaction',
+    )
+    description = models.CharField(max_length=180, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(
+                fields=['wallet', '-created_at'],
+                name='payments_ai_wallet__73d85b_idx',
+            ),
+            models.Index(
+                fields=['transaction_type', '-created_at'],
+                name='payments_ai_transac_1c020a_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.transaction_type} {self.amount} for wallet {self.wallet_id}'
+
+
 class BNPLUser(models.Model):
     """Tracks users who have opted in for Buy Now, Pay Later."""
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='bnpl')

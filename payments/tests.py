@@ -1,5 +1,7 @@
+from django.core.management import call_command
 from django.contrib.auth import get_user_model
 from django.test import TestCase
+from django.test import override_settings
 from django.utils import timezone
 from decimal import Decimal
 from datetime import timedelta
@@ -7,9 +9,20 @@ from unittest.mock import patch
 
 from bnpl.models import BNPLAccount
 from marketplace.models import MerchantProfile
-from orders.models import Order
-from payments.models import Payment
-from payments.views import get_order_payment_progress, release_expired_boost_checkout
+from orders.models import IncomingCallSession, Order
+from payments.models import (
+    AIWallet,
+    AIWalletTransaction,
+    Payment,
+)
+from payments.ai_wallet import calculate_ai_call_charge, settle_call_usage
+from orders.voice_integration import normalize_kenyan_phone_number
+from payments.views import (
+    MpesaIntegrationError,
+    MpesaSTKPushView,
+    get_order_payment_progress,
+    release_expired_boost_checkout,
+)
 from rest_framework.test import APIClient
 from services.models import Service
 from users.models import Location
@@ -222,3 +235,410 @@ class BillingPromptEndpointTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 403)
+
+
+@override_settings(
+    SAUTIKIT_API_BASE_URL='https://api.sautikit.com',
+    SAUTIKIT_API_TOKEN='test-sautikit-api-token',
+    SAUTIKIT_CACHE_NUMBER='+254700000000',
+    VAPI_SERVER_SECRET='test-vapi-secret',
+    CACHE_AI_RATE_KES_PER_MINUTE=Decimal('5'),
+    CACHE_AI_MAX_CALL_SECONDS=900,
+    VOICE_CONTEXT_REDIS_URL='',
+    MPESA_CONSUMER_KEY='test-mpesa-key',
+    MPESA_CONSUMER_SECRET='test-mpesa-secret',
+)
+class AIWalletTests(TestCase):
+    def setUp(self):
+        self.customer = User.objects.create_user(
+            username=f'ai_customer_{timezone.now().timestamp()}',
+            password='secret123',
+            role='customer',
+            phone='+254712345678',
+        )
+        self.session = IncomingCallSession.objects.create(
+            sautikit_session_id='HD_ai_wallet_test',
+            original_caller_number='+254712345678',
+            caller_number_e164='+254712345678',
+            caller_number_local='0712345678',
+            called_number='+254700000000',
+            client_dialed_number='+254700000000',
+            direction='inbound',
+            call_state='Bridged',
+            call_status='active',
+            is_active=True,
+            call_started_at=timezone.now(),
+            customer=self.customer,
+            customer_lookup_status='complete',
+            context_expires_at=timezone.now() + timedelta(minutes=15),
+        )
+        self.client = APIClient()
+        self.client.credentials(
+            HTTP_AUTHORIZATION='Bearer test-vapi-secret'
+        )
+
+    def test_wallet_balance_endpoint_requires_user_auth_and_returns_kes(self):
+        wallet = AIWallet.objects.create(
+            user=self.customer,
+            balance=Decimal('125.50'),
+        )
+        self.client.credentials()
+        self.client.force_authenticate(user=self.customer)
+
+        response = self.client.get('/payments/ai-wallet/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['balance'], '125.50')
+        self.assertEqual(response.data['currency'], 'KES')
+        self.assertEqual(response.data['rate_kes_per_minute'], '5')
+        self.assertEqual(wallet.balance, Decimal('125.50'))
+
+    def test_voice_topup_requires_customer_confirmation_and_active_caller(self):
+        response = self.client.post(
+            '/payments/ai-wallet/voice-top-up/',
+            {'amount': 100, 'phone_number': '+254712345678'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data['error'],
+            'customer_confirmation_required',
+        )
+        self.assertFalse(Payment.objects.filter(user=self.customer).exists())
+
+    def test_voice_topup_uses_verified_registered_phone_and_dedupes_prompt(self):
+        verified_phone = normalize_kenyan_phone_number('+254712345678')
+        verified_did = normalize_kenyan_phone_number('+254700000000')
+        with (
+            patch(
+                'payments.views.verify_sautikit_call',
+                return_value=(verified_phone, verified_did),
+            ),
+            patch(
+                'payments.views.MpesaSTKPushView._get_access_token',
+                return_value='test-token',
+            ),
+            patch(
+                'payments.views.MpesaSTKPushView._initiate_stk_push',
+                return_value={'CheckoutRequestID': 'ws_CO_ai_topup'},
+            ) as initiate_stk_push,
+        ):
+            first = self.client.post(
+                '/payments/ai-wallet/voice-top-up/',
+                {
+                    'amount': 100,
+                    'phone_number': '0712345678',
+                    'customer_confirmed': True,
+                },
+                format='json',
+            )
+            duplicate = self.client.post(
+                '/payments/ai-wallet/voice-top-up/',
+                {
+                    'amount': 100,
+                    'customer_confirmed': True,
+                },
+                format='json',
+            )
+
+        self.assertEqual(first.status_code, 202)
+        self.assertEqual(first.data['phone_number'], '254*****678')
+        self.assertEqual(duplicate.status_code, 202)
+        self.assertEqual(duplicate.data['status'], 'pending')
+        initiate_stk_push.assert_called_once_with(
+            'test-token',
+            100,
+            '254712345678',
+            'CACHEAI',
+            transaction_desc='Cache AI topup',
+        )
+        payment = Payment.objects.get(provider_reference='ws_CO_ai_topup')
+        self.assertTrue(payment.raw_payload['is_ai_wallet_topup'])
+        self.assertEqual(payment.user, self.customer)
+
+    def test_voice_topup_rejects_an_arbitrary_phone(self):
+        with patch(
+            'payments.views.verify_sautikit_call',
+            return_value=(
+                normalize_kenyan_phone_number('+254712345678'),
+                normalize_kenyan_phone_number('+254700000000'),
+            ),
+        ):
+            response = self.client.post(
+                '/payments/ai-wallet/voice-top-up/',
+                {
+                    'amount': 100,
+                    'phone_number': '+254711111111',
+                    'customer_confirmed': True,
+                },
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data['error'],
+            'phone_number_must_match_verified_caller',
+        )
+
+    def test_mpesa_callback_credits_topup_once_after_provider_verification(self):
+        payment = Payment.objects.create(
+            user=self.customer,
+            amount=Decimal('100'),
+            phone_number='254712345678',
+            provider='mpesa',
+            provider_reference='ws_CO_ai_callback',
+            status=Payment.STATUS_INITIATED,
+            initiated_at=timezone.now(),
+            raw_payload={
+                'is_ai_wallet_topup': True,
+                'sautikit_session_id': self.session.sautikit_session_id,
+            },
+        )
+        callback = {
+            'Body': {
+                'stkCallback': {
+                    'CheckoutRequestID': payment.provider_reference,
+                    'ResultCode': 0,
+                    'CallbackMetadata': {
+                        'Item': [
+                            {'Name': 'Amount', 'Value': 100},
+                            {'Name': 'MpesaReceiptNumber', 'Value': 'ABC123'},
+                            {'Name': 'PhoneNumber', 'Value': 254712345678},
+                        ],
+                    },
+                },
+            },
+        }
+        with patch.object(
+            MpesaSTKPushView,
+            '_query_transaction_status',
+            return_value={'result_code': '0'},
+        ) as query_status:
+            first = APIClient().post(
+                '/payments/mpesa/callback/',
+                callback,
+                format='json',
+            )
+            duplicate = APIClient().post(
+                '/payments/mpesa/callback/',
+                callback,
+                format='json',
+            )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(duplicate.status_code, 200)
+        query_status.assert_called_once_with(payment.provider_reference)
+        wallet = AIWallet.objects.get(user=self.customer)
+        self.assertEqual(wallet.balance, Decimal('100'))
+        self.assertEqual(
+            AIWalletTransaction.objects.filter(payment=payment).count(),
+            1,
+        )
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.STATUS_SUCCESS)
+
+    def test_mismatched_mpesa_callback_does_not_credit_wallet(self):
+        payment = Payment.objects.create(
+            user=self.customer,
+            amount=Decimal('100'),
+            phone_number='254712345678',
+            provider='mpesa',
+            provider_reference='ws_CO_ai_bad_callback',
+            status=Payment.STATUS_INITIATED,
+            initiated_at=timezone.now(),
+            raw_payload={'is_ai_wallet_topup': True},
+        )
+        callback = {
+            'Body': {
+                'stkCallback': {
+                    'CheckoutRequestID': payment.provider_reference,
+                    'ResultCode': 0,
+                    'CallbackMetadata': {
+                        'Item': [
+                            {'Name': 'Amount', 'Value': 200},
+                            {'Name': 'MpesaReceiptNumber', 'Value': 'ABC123'},
+                            {'Name': 'PhoneNumber', 'Value': 254712345678},
+                        ],
+                    },
+                },
+            },
+        }
+
+        response = APIClient().post(
+            '/payments/mpesa/callback/',
+            callback,
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(AIWallet.objects.filter(user=self.customer).exists())
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.STATUS_FAILED)
+
+    def test_pending_ai_topup_callback_is_retried_and_credited(self):
+        payment = Payment.objects.create(
+            user=self.customer,
+            amount=Decimal('100'),
+            phone_number='254712345678',
+            provider='mpesa',
+            provider_reference='ws_CO_ai_pending_callback',
+            status=Payment.STATUS_INITIATED,
+            initiated_at=timezone.now(),
+            raw_payload={'is_ai_wallet_topup': True},
+        )
+        callback = {
+            'Body': {
+                'stkCallback': {
+                    'CheckoutRequestID': payment.provider_reference,
+                    'ResultCode': 0,
+                    'CallbackMetadata': {
+                        'Item': [
+                            {'Name': 'Amount', 'Value': 100},
+                            {'Name': 'MpesaReceiptNumber', 'Value': 'ABC123'},
+                            {'Name': 'PhoneNumber', 'Value': 254712345678},
+                        ],
+                    },
+                },
+            },
+        }
+        with patch.object(
+            MpesaSTKPushView,
+            '_query_transaction_status',
+            return_value={'result_code': '1'},
+        ):
+            response = APIClient().post(
+                '/payments/mpesa/callback/',
+                callback,
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, 503)
+        payment.refresh_from_db()
+        self.assertEqual(
+            payment.raw_payload['pending_ai_wallet_callback'],
+            callback,
+        )
+        self.assertFalse(AIWallet.objects.filter(user=self.customer).exists())
+
+        with (
+            patch(
+                'payments.management.commands.reconcile_ai_wallet.'
+                'enforce_call_duration_limit',
+                return_value=(0, 0),
+            ),
+            patch(
+                'payments.management.commands.reconcile_ai_wallet.'
+                'settle_pending_call_usage',
+                return_value=(0, 0),
+            ),
+            patch.object(
+                MpesaSTKPushView,
+                '_query_transaction_status',
+                return_value={'result_code': '0'},
+            ),
+        ):
+            call_command('reconcile_ai_wallet')
+
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.STATUS_SUCCESS)
+        self.assertNotIn(
+            'pending_ai_wallet_callback',
+            payment.raw_payload,
+        )
+        self.assertEqual(
+            AIWallet.objects.get(user=self.customer).balance,
+            Decimal('100'),
+        )
+        self.assertEqual(
+            AIWalletTransaction.objects.filter(payment=payment).count(),
+            1,
+        )
+
+    def test_ai_topup_callback_saves_for_retry_when_provider_query_fails(self):
+        payment = Payment.objects.create(
+            user=self.customer,
+            amount=Decimal('100'),
+            phone_number='254712345678',
+            provider='mpesa',
+            provider_reference='ws_CO_ai_query_error',
+            status=Payment.STATUS_INITIATED,
+            initiated_at=timezone.now(),
+            raw_payload={'is_ai_wallet_topup': True},
+        )
+        callback = {
+            'Body': {
+                'stkCallback': {
+                    'CheckoutRequestID': payment.provider_reference,
+                    'ResultCode': 0,
+                    'CallbackMetadata': {
+                        'Item': [
+                            {'Name': 'Amount', 'Value': 100},
+                            {'Name': 'MpesaReceiptNumber', 'Value': 'ABC123'},
+                            {'Name': 'PhoneNumber', 'Value': 254712345678},
+                        ],
+                    },
+                },
+            },
+        }
+        with patch.object(
+            MpesaSTKPushView,
+            '_query_transaction_status',
+            side_effect=MpesaIntegrationError('provider unavailable'),
+        ):
+            response = APIClient().post(
+                '/payments/mpesa/callback/',
+                callback,
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, 503)
+        payment.refresh_from_db()
+        self.assertEqual(
+            payment.raw_payload['pending_ai_wallet_callback'],
+            callback,
+        )
+
+    def test_call_duration_is_charged_proportionally_and_once_even_negative(self):
+        self.assertEqual(
+            calculate_ai_call_charge(90),
+            (90, Decimal('7.50')),
+        )
+        self.session.is_active = False
+        self.session.call_status = 'completed'
+        self.session.call_ended_at = timezone.now()
+        self.session.save(update_fields=[
+            'is_active',
+            'call_status',
+            'call_ended_at',
+        ])
+        call_record = {
+            'status': 'completed',
+            'ended_at': timezone.now().isoformat(),
+            'duration_seconds': 90,
+        }
+        verification_result = (
+            call_record,
+            normalize_kenyan_phone_number('+254712345678'),
+            normalize_kenyan_phone_number('+254700000000'),
+        )
+
+        with patch(
+            'payments.ai_wallet.get_sautikit_call_details',
+            return_value=verification_result,
+        ):
+            self.assertTrue(settle_call_usage(self.session))
+            self.assertTrue(settle_call_usage(self.session))
+
+        wallet = AIWallet.objects.get(user=self.customer)
+        self.assertEqual(wallet.balance, Decimal('-7.50'))
+        self.assertEqual(
+            AIWalletTransaction.objects.filter(
+                call_session=self.session
+            ).count(),
+            1,
+        )
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.billed_duration_seconds, 90)
+        self.assertEqual(self.session.usage_cost, Decimal('7.50'))
+        self.assertIsNotNone(self.session.usage_settled_at)

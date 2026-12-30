@@ -12,6 +12,7 @@ https://docs.djangoproject.com/en/4.1/ref/settings/
 
 from pathlib import Path
 from urllib.parse import urlparse
+from decimal import Decimal, InvalidOperation
 
 import os
 import environ
@@ -260,6 +261,48 @@ STATICFILES_FINDERS = [
 # https://docs.djangoproject.com/en/4.1/ref/settings/#default-auto-field
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+SAUTIKIT_API_BASE_URL = os.getenv(
+    'SAUTIKIT_API_BASE_URL',
+    'https://api.sautikit.com',
+).rstrip('/')
+SAUTIKIT_API_TOKEN = os.getenv('SAUTIKIT_API_TOKEN', '').strip()
+SAUTIKIT_CACHE_NUMBER = os.getenv('SAUTIKIT_CACHE_NUMBER', '').strip()
+SAUTIKIT_WEBHOOK_SECRET = os.getenv('SAUTIKIT_WEBHOOK_SECRET', '').strip()
+VAPI_SERVER_SECRET = os.getenv('VAPI_SERVER_SECRET', '').strip()
+
+try:
+    CACHE_CALL_CONTEXT_TTL = int(
+        os.getenv('CACHE_CALL_CONTEXT_TTL', '900')
+    )
+except ValueError as exc:
+    raise ImproperlyConfigured(
+        'CACHE_CALL_CONTEXT_TTL must be an integer.'
+    ) from exc
+if not 60 <= CACHE_CALL_CONTEXT_TTL <= 3600:
+    raise ImproperlyConfigured(
+        'CACHE_CALL_CONTEXT_TTL must be between 60 and 3600 seconds.'
+    )
+
+VOICE_CONTEXT_REDIS_URL = (
+    os.getenv('VOICE_CONTEXT_REDIS_URL')
+    or os.getenv('REDIS_URL')
+    or ''
+).strip()
+
+try:
+    CACHE_AI_RATE_KES_PER_MINUTE = Decimal(
+        os.getenv('CACHE_AI_RATE_KES_PER_MINUTE', '5')
+    )
+except InvalidOperation as exc:
+    raise ImproperlyConfigured(
+        'CACHE_AI_RATE_KES_PER_MINUTE must be a positive decimal.'
+    ) from exc
+if not CACHE_AI_RATE_KES_PER_MINUTE.is_finite() or CACHE_AI_RATE_KES_PER_MINUTE <= 0:
+    raise ImproperlyConfigured(
+        'CACHE_AI_RATE_KES_PER_MINUTE must be a positive decimal.'
+    )
+CACHE_AI_MAX_CALL_SECONDS = 900
 
 
 # CSRF settings - Configure for token-based authentication from frontend
